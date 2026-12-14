@@ -17,7 +17,7 @@ import {
   Sparkles
 } from 'lucide-react';
 import { SyncSettings } from '../../types';
-import { githubSync, utf8ToBase64, base64ToUtf8 } from '../../services/githubSync';
+import { DEFAULT_SYNC_REPO, syncRepo, githubSync, utf8ToBase64, base64ToUtf8 } from '../../services/githubSync';
 import { exportBackupToFile, importBackupFromFile } from '../../services/exportImport';
 
 interface SettingsViewProps {
@@ -36,7 +36,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDataReloaded,
 }) => {
   const [token, setToken] = useState(settings.githubToken);
-  const [repo, setRepo] = useState(settings.githubRepo || 'Levzik/pokupochki');
+  const [repo, setRepo] = useState(settings.githubRepo || DEFAULT_SYNC_REPO);
   const [branch, setBranch] = useState(settings.githubBranch || 'main');
   const [filePath, setFilePath] = useState(settings.githubFilePath || 'pokupochki-data.json');
   const [autoSync, setAutoSync] = useState(settings.autoSync);
@@ -49,7 +49,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (!token.trim() || !repo.trim()) return '';
     const payload = JSON.stringify({
       githubToken: token.trim(),
-      githubRepo: repo.trim(),
+      githubRepo: syncRepo(repo),
       githubBranch: branch.trim() || 'main',
       githubFilePath: filePath.trim() || 'pokupochki-data.json',
     });
@@ -82,13 +82,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const json = JSON.parse(base64ToUtf8(b64));
       if (json.githubToken && json.githubRepo) {
         setToken(json.githubToken);
-        setRepo(json.githubRepo);
+        setRepo(syncRepo(json.githubRepo));
         if (json.githubBranch) setBranch(json.githubBranch);
         if (json.githubFilePath) setFilePath(json.githubFilePath);
         setAutoSync(true);
         onUpdateSettings({
           githubToken: json.githubToken,
-          githubRepo: json.githubRepo,
+          githubRepo: syncRepo(json.githubRepo),
           githubBranch: json.githubBranch || 'main',
           githubFilePath: json.githubFilePath || 'pokupochki-data.json',
           autoSync: true,
@@ -114,7 +114,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleSaveGitHubConfig = () => {
     onUpdateSettings({
       githubToken: token.trim(),
-      githubRepo: repo.trim(),
+      githubRepo: syncRepo(repo),
       githubBranch: branch.trim() || 'main',
       githubFilePath: filePath.trim() || 'pokupochki-data.json',
       autoSync
@@ -130,7 +130,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
     setTestingConnection(true);
     setTestResult(null);
-    const res = await githubSync.testConnection(token, repo);
+    const res = await githubSync.testConnection(token, syncRepo(repo));
     setTestingConnection(false);
     setTestResult(res);
   };
@@ -196,7 +196,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         <p className="text-xs text-stone-600 leading-relaxed">
-          Чтобы сайт на ПК и APK на телефоне обновлялись одновременно, скопируйте ссылку подключения на одном устройстве и откройте на другом:
+          Чтобы сайт на ПК и APK на телефоне обновлялись одновременно, скопируйте ссылку подключения на одном устройстве и вставьте её в настройках второго устройства. Ссылка содержит секретный токен.
         </p>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
@@ -221,7 +221,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         {copySuccess && (
           <p className="text-xs font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 p-2.5 rounded-xl animate-in fade-in">
-            ✓ Ссылка скопирована! Отправьте её себе в Telegram/мессенджер и откройте на телефоне (или вставьте в поле ниже на телефоне).
+            Ссылка содержит токен GitHub. Используйте её только на своих устройствах и никому не пересылайте.
           </p>
         )}
 
@@ -233,7 +233,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </label>
           <div className="flex flex-col sm:flex-row gap-2">
             <input
-              type="text"
+              type="password"
               value={pasteLink}
               onChange={(e) => setPasteLink(e.target.value)}
               placeholder="Вставьте ссылку https://...#sync=... или код"
@@ -263,7 +263,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Синхронизация с GitHub
               </h3>
               <p className="text-xs text-stone-500 font-medium">
-                Приватный репозиторий для безопасного бэкапа и кросс-девайса
+                В публичном репозитории покупки и фото видны всем. Выберите приватный репозиторий.
               </p>
             </div>
           </div>
@@ -318,7 +318,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             </div>
             <p className="text-[11px] text-stone-400 mt-1">
-              Токен хранится исключительно локально в браузере (IndexedDB). Требуются права <code className="bg-stone-100 px-1 rounded">repo</code>.
+              Выберите Fine-grained token только для приватного репозитория покупок с правами Contents — Read and write. Токен хранится в браузере.
             </p>
           </div>
 

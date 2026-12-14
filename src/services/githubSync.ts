@@ -1,6 +1,13 @@
 import { AppData, DailyItem, MainPurchase, SyncSettings } from '../types';
 import { db } from './db';
 
+export const DEFAULT_SYNC_REPO = 'Levzik/pokupochki-data';
+
+export function syncRepo(value: string): string {
+  const name = value.trim().replace(/^https:\/\/github\.com\//i, '').replace(/\/$/, '').replace(/\.git$/i, '');
+  return name.toLowerCase() === 'levzik/pokupochki' ? DEFAULT_SYNC_REPO : name;
+}
+
 // High-performance, chunked Unicode-safe Base64 encoding/decoding
 // Safely handles large JSON snapshots with base64 images without call stack limits
 export function utf8ToBase64(str: string): string {
@@ -40,6 +47,7 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutM
   try {
     const response = await fetch(url, {
       ...options,
+      cache: 'no-store',
       signal: controller.signal,
     });
     return response;
@@ -48,56 +56,33 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutM
   }
 }
 
-// Check if snapshot contains any real data changes vs remote
+function parseSnapshot(text: string): AppData {
+  const data = JSON.parse(text);
+  const validList = (items: unknown) => Array.isArray(items) &&
+    items.every(i => typeof i?.id === 'string' && i.id && typeof i.title === 'string' &&
+      typeof i.completed === 'boolean' && Number.isFinite(Date.parse(i.updatedAt || i.createdAt))) &&
+    new Set(items.map(i => i.id)).size === items.length;
+  const deleted = data?.deletedIds ?? {};
+  if (data?.version !== 1 || !validList(data.dailyItems) || !validList(data.mainPurchases) ||
+      typeof deleted !== 'object' || Array.isArray(deleted) ||
+      Object.values(deleted).some(v => typeof v !== 'string' || !Number.isFinite(Date.parse(v)))) {
+    throw new Error('Неверный формат файла покупок. Запись отменена.');
+  }
+  return data;
+}
+
 function hasSignificantChanges(a: AppData, b: AppData | null): boolean {
   if (!b) return true;
-  const aDaily = a.dailyItems || [];
-  const bDaily = b.dailyItems || [];
-  if (aDaily.length !== bDaily.length) return true;
-
-  const aMain = a.mainPurchases || [];
-  const bMain = b.mainPurchases || [];
-  if (aMain.length !== bMain.length) return true;
-
-  const aDel = a.deletedIds || {};
-  const bDel = b.deletedIds || {};
-  const aDelKeys = Object.keys(aDel);
-  const bDelKeys = Object.keys(bDel);
-  if (aDelKeys.length !== bDelKeys.length) return true;
-  for (const k of aDelKeys) {
-    if (aDel[k] !== bDel[k]) return true;
-  }
-
-  const bDailyMap = new Map(bDaily.map(i => [i.id, i]));
-  for (const item of aDaily) {
-    const existing = bDailyMap.get(item.id);
-    if (!existing) return true;
-    if (item.title !== existing.title ||
-        item.completed !== existing.completed ||
-        item.price !== existing.price ||
-        item.updatedAt !== existing.updatedAt ||
-        item.order !== existing.order) {
-      return true;
-    }
-  }
-
-  const bMainMap = new Map(bMain.map(i => [i.id, i]));
-  for (const item of aMain) {
-    const existing = bMainMap.get(item.id);
-    if (!existing) return true;
-    if (item.title !== existing.title ||
-        item.price !== existing.price ||
-        item.savedAmount !== existing.savedAmount ||
-        item.completed !== existing.completed ||
-        item.piggyBankEnabled !== existing.piggyBankEnabled ||
-        item.updatedAt !== existing.updatedAt ||
-        item.imageUrl !== existing.imageUrl ||
-        item.order !== existing.order) {
-      return true;
-    }
-  }
-
-  return false;
+  // Compare all persisted fields, ignoring array order and export timestamps.
+  const same = (left: (DailyItem | MainPurchase)[], right: (DailyItem | MainPurchase)[]) => {
+    const byId = new Map(right.map(item => [item.id, item]));
+    return left.length === right.length && left.every(item =>
+      JSON.stringify(item) === JSON.stringify(byId.get(item.id)));
+  };
+  const deleted = b.deletedIds || {};
+  return !same(a.dailyItems, b.dailyItems) || !same(a.mainPurchases, b.mainPurchases) ||
+    Object.keys(a.deletedIds || {}).length !== Object.keys(deleted).length ||
+    Object.entries(a.deletedIds || {}).some(([id, date]) => deleted[id] !== date);
 }
 
 export class GitHubSyncService {
@@ -105,7 +90,7 @@ export class GitHubSyncService {
    * Performs fast two-way synchronization between local IndexedDB and private GitHub repo.
    * Tracks tombstones to permanently delete removed items, and only pushes when real changes exist.
    */
-  async sync(settings: SyncSettings): Promise<SyncResult> {
+  async sync(settings: SyncSettings, retries = 2): Promise<SyncResult> {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       return {
         success: false,
@@ -116,18 +101,23 @@ export class GitHubSyncService {
 
     if (!settings.githubToken.trim() || !settings.githubRepo.trim()) {
       return {
-        success: true,
+        success: false,
         message: 'Сохранено локально (GitHub не подключен)'
       };
     }
 
-    const repo = settings.githubRepo.trim().replace(/^https:\/\/github\.com\//, '').replace(/\.git$/, '');
-    const path = settings.githubFilePath.trim() || 'pokupochki-data.json';
+    const repo = syncRepo(settings.githubRepo);
+    const path = (settings.githubFilePath.trim() || 'pokupochki-data.json').split('/').map(encodeURIComponent).join('/');
     const branch = settings.githubBranch.trim() || 'main';
     const token = settings.githubToken.trim();
 
     try {
-      const apiUrl = `https://api.github.com/repos/${repo}/contents/${path}?ref=${branch}`;
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || path.split('/').some(part => !part || part === '..' || part === '.')) {
+        throw new Error('Проверьте имя репозитория и путь к файлу');
+      }
+      const access = await this.testConnection(token, repo);
+      if (!access.success) return { ...access, error: access.message };
+      const apiUrl = `https://api.github.com/repos/${repo}/contents/${path}?ref=${encodeURIComponent(branch)}`;
       
       const getResponse = await fetchWithTimeout(apiUrl, {
         headers: {
@@ -142,15 +132,25 @@ export class GitHubSyncService {
 
       if (getResponse.status === 200) {
         const fileInfo = await getResponse.json();
+        if (fileInfo.type !== 'file' || !/^[a-f0-9]{40}$/.test(fileInfo.sha)) {
+          throw new Error('Не удалось определить версию файла покупок.');
+        }
         remoteSha = fileInfo.sha;
-        const decodedContent = base64ToUtf8(fileInfo.content.replace(/\s/g, ''));
-        try {
-          remoteData = JSON.parse(decodedContent);
-        } catch {
-          console.warn('Failed to parse remote JSON, will overwrite with local snapshot.');
+        if (fileInfo.encoding === 'base64' && fileInfo.content) {
+          remoteData = parseSnapshot(base64ToUtf8(fileInfo.content));
+        } else {
+          // Contents omits large payloads. Read exactly the blob used for the conditional PUT.
+          const blob = await fetchWithTimeout(`https://api.github.com/repos/${repo}/git/blobs/${remoteSha}`, {
+            headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github.raw+json' }
+          }, 30000);
+          if (!blob.ok) throw new Error(`Не удалось скачать покупки (HTTP ${blob.status})`);
+          remoteData = parseSnapshot(await blob.text());
         }
       } else if (getResponse.status === 404) {
-        // File does not exist yet; will create fresh
+        if (repo.toLowerCase() === DEFAULT_SYNC_REPO.toLowerCase() && path === 'pokupochki-data.json') {
+          throw new Error('Нет доступа к файлу покупок. Проверьте права токена Contents.');
+        }
+        // Allow first use of a custom private file.
         remoteData = null;
       } else if (getResponse.status === 403 || getResponse.status === 429) {
         const remaining = getResponse.headers.get('x-ratelimit-remaining');
@@ -183,14 +183,7 @@ export class GitHubSyncService {
         };
       }
 
-      // Read current local state (includes tombstones)
-      const localSnapshot = await db.exportSnapshot();
-
-      // Merge remote with local using tombstones
-      const mergedSnapshot: AppData = this.mergeSnapshots(localSnapshot, remoteData);
-
-      // Save merged snapshot locally (overwrite=true with tombstones applied)
-      await db.importSnapshot(mergedSnapshot, true);
+      const mergedSnapshot = await db.mergeForSync(local => this.mergeSnapshots(local, remoteData));
 
       // Check if merged snapshot is identical to remote data
       // If no changes need to be pushed, skip PUT request to avoid hitting GitHub commit rate limits!
@@ -215,7 +208,7 @@ export class GitHubSyncService {
         putBody.sha = remoteSha;
       }
 
-      let putResponse = await fetchWithTimeout(`https://api.github.com/repos/${repo}/contents/${path}`, {
+      const putResponse = await fetchWithTimeout(`https://api.github.com/repos/${repo}/contents/${path}`, {
         method: 'PUT',
         headers: {
           'Authorization': `Bearer ${token}`,
@@ -224,32 +217,11 @@ export class GitHubSyncService {
           'User-Agent': 'Pokupochki-PWA'
         },
         body: JSON.stringify(putBody)
-      }, 10000);
+      }, 30000);
 
-      // Handle 409 Conflict: auto-retry once with the latest sha
-      if (putResponse.status === 409) {
-        console.warn('Sync conflict 409 detected, fetching latest remote sha and retrying...');
-        const refetchRes = await fetchWithTimeout(apiUrl, {
-          headers: {
-            'Authorization': `Bearer ${token}`,
-            'Accept': 'application/vnd.github.v3+json',
-            'User-Agent': 'Pokupochki-PWA'
-          }
-        }, 8000);
-        if (refetchRes.status === 200) {
-          const freshInfo = await refetchRes.json();
-          putBody.sha = freshInfo.sha;
-          putResponse = await fetchWithTimeout(`https://api.github.com/repos/${repo}/contents/${path}`, {
-            method: 'PUT',
-            headers: {
-              'Authorization': `Bearer ${token}`,
-              'Accept': 'application/vnd.github.v3+json',
-              'Content-Type': 'application/json',
-              'User-Agent': 'Pokupochki-PWA'
-            },
-            body: JSON.stringify(putBody)
-          }, 10000);
-        }
+      // Never reuse a stale payload with a new SHA.
+      if (retries > 0 && (putResponse.status === 409 || (!remoteSha && putResponse.status === 422))) {
+        return this.sync(settings, retries - 1);
       }
 
       if (!putResponse.ok) {
@@ -280,12 +252,12 @@ export class GitHubSyncService {
       };
 
     } catch (err: unknown) {
-      console.warn('Sync network error:', err);
+
       const isAbort = err instanceof DOMException && err.name === 'AbortError';
       const msg = isAbort ? 'Таймаут синхронизации (проверьте интернет)' : (err instanceof Error ? err.message : String(err));
       return {
         success: false,
-        message: 'Ошибка сети при синхронизации',
+        message: 'Синхронизация не завершена',
         error: msg
       };
     }
@@ -335,7 +307,7 @@ export class GitHubSyncService {
     for (const item of (local.dailyItems || [])) {
       if (!isDeleted(item.id, item.updatedAt, item.createdAt)) {
         const existing = dailyMap.get(item.id);
-        if (!existing || new Date(item.updatedAt || item.createdAt || 0).getTime() >= new Date(existing.updatedAt || existing.createdAt || 0).getTime()) {
+        if (!existing || new Date(item.updatedAt || item.createdAt || 0).getTime() > new Date(existing.updatedAt || existing.createdAt || 0).getTime()) {
           dailyMap.set(item.id, item);
         }
       }
@@ -351,7 +323,7 @@ export class GitHubSyncService {
     for (const item of (local.mainPurchases || [])) {
       if (!isDeleted(item.id, item.updatedAt, item.createdAt)) {
         const existing = mainMap.get(item.id);
-        if (!existing || new Date(item.updatedAt || item.createdAt || 0).getTime() >= new Date(existing.updatedAt || existing.createdAt || 0).getTime()) {
+        if (!existing || new Date(item.updatedAt || item.createdAt || 0).getTime() > new Date(existing.updatedAt || existing.createdAt || 0).getTime()) {
           mainMap.set(item.id, item);
         }
       }
@@ -373,7 +345,7 @@ export class GitHubSyncService {
   async testConnection(token: string, repo: string): Promise<{ success: boolean; message: string }> {
     const cleanRepo = repo.trim().replace(/^https:\/\/github\.com\//, '').replace(/\.git$/, '');
     try {
-      const res = await fetch(`https://api.github.com/repos/${cleanRepo}`, {
+      const res = await fetchWithTimeout(`https://api.github.com/repos/${cleanRepo}`, {
         headers: {
           'Authorization': `Bearer ${token.trim()}`,
           'Accept': 'application/vnd.github.v3+json',
@@ -382,7 +354,10 @@ export class GitHubSyncService {
       });
       if (res.status === 200) {
         const json = await res.json();
-        return { 
+        if (json.private !== true || json.permissions?.push === false) {
+          return { success: false, message: 'Нужен приватный репозиторий с правом записи' };
+        }
+        return {
           success: true, 
           message: `Подключено: ${json.full_name} (${json.private ? 'приватный' : 'публичный'})` 
         };

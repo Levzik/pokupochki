@@ -1,86 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { DailyItem, MainPurchase, SyncSettings } from '../types';
 import { db } from '../services/db';
-import { githubSync, base64ToUtf8 } from '../services/githubSync';
+import { githubSync, base64ToUtf8, DEFAULT_SYNC_REPO, syncRepo } from '../services/githubSync';
 import { matchProduct } from '../data/productCatalog';
-
-// Initial demo items matching the visual references if DB is freshly opened
-const INITIAL_DAILY: DailyItem[] = [
-  {
-    id: 'd-1',
-    title: 'Хлеб',
-    price: 90,
-    imageUrl: './products/bread.jpg',
-    category: 'Хлеб и выпечка',
-    completed: false,
-    createdAt: new Date(Date.now() - 3600000 * 2).toISOString(),
-    updatedAt: new Date(Date.now() - 3600000 * 2).toISOString(),
-  },
-  {
-    id: 'd-2',
-    title: 'Молоко',
-    price: 130,
-    imageUrl: './products/milk.jpg',
-    category: 'Молочные продукты и яйца',
-    completed: false,
-    createdAt: new Date(Date.now() - 3600000).toISOString(),
-    updatedAt: new Date(Date.now() - 3600000).toISOString(),
-  },
-  {
-    id: 'd-3',
-    title: 'Чай',
-    price: 270,
-    imageUrl: './products/tea.jpg',
-    category: 'Заморозка и напитки',
-    completed: false,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  }
-];
-
-const INITIAL_MAIN: MainPurchase[] = [
-  {
-    id: 'm-1',
-    title: 'Монитор',
-    price: 45000,
-    imageUrl: 'https://images.unsplash.com/photo-1527443224154-c4a3942d3acf?w=600&auto=format&fit=crop&q=80',
-    piggyBankEnabled: true,
-    savedAmount: 12000,
-    category: 'Электроника',
-    note: '4K IPS 27 дюймов для работы',
-    completed: false,
-    createdAt: new Date(Date.now() - 86400000 * 5).toISOString(),
-    updatedAt: new Date(Date.now() - 86400000 * 5).toISOString(),
-  },
-  {
-    id: 'm-2',
-    title: 'Наушники',
-    price: 18000,
-    imageUrl: 'https://images.unsplash.com/photo-1505740420928-5e560c06d30e?w=600&auto=format&fit=crop&q=80',
-    piggyBankEnabled: false,
-    savedAmount: 6000,
-    category: 'Гаджеты',
-    note: 'Беспроводные с шумоподавлением',
-    completed: false,
-    createdAt: new Date(Date.now() - 86400000 * 3).toISOString(),
-    updatedAt: new Date(Date.now() - 86400000 * 3).toISOString(),
-  },
-  {
-    id: 'm-3',
-    title: 'Гитара',
-    price: 32000,
-    imageUrl: 'https://images.unsplash.com/photo-1510915361894-db8b60106cb1?w=600&auto=format&fit=crop&q=80',
-    piggyBankEnabled: false,
-    savedAmount: 0,
-    category: 'Хобби',
-    note: 'Электрогитара типа Stratocaster',
-    completed: false,
-    createdAt: new Date(Date.now() - 86400000).toISOString(),
-    updatedAt: new Date(Date.now() - 86400000).toISOString(),
-  }
-];
-
-const DEFAULT_SYNC_REPO = 'Levzik/pokupochki';
 
 const sortByOrder = <T extends { order?: number; createdAt?: string }>(items: T[]): T[] => {
   return [...items].sort((a, b) => {
@@ -115,7 +37,7 @@ export function usePokupochki() {
   const isSyncingRef = useRef(false);
   const pendingSyncRef = useRef(false);
   const lastSyncTimestampRef = useRef(0);
-  const syncTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const syncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Helper to notify native Android widget bridge if running inside native Android App
   const syncToAndroidBridge = (items: DailyItem[]) => {
@@ -209,7 +131,6 @@ export function usePokupochki() {
       let daily = await db.getAllDailyItems();
       let main = await db.getAllMainPurchases();
       let loadedSettings = await db.getSettings();
-      const hasInitialized = await db.getHasInitialized();
       const deletedIds = await db.getDeletedIds();
 
       // Check URL hash for pairing link (#sync=<base64-payload>)
@@ -219,10 +140,15 @@ export function usePokupochki() {
           if (match && match[1]) {
             const rawJson = base64ToUtf8(decodeURIComponent(match[1]));
             const parsed = JSON.parse(rawJson);
-            if (parsed.githubToken && parsed.githubRepo) {
+            if (typeof parsed.githubToken === 'string' && parsed.githubToken &&
+                typeof parsed.githubRepo === 'string' && parsed.githubRepo &&
+                window.confirm(`Подключить синхронизацию с ${syncRepo(parsed.githubRepo)}? Ваши покупки будут отправлены в этот репозиторий. Используйте только свою ссылку.`)) {
               loadedSettings = {
                 ...loadedSettings,
-                ...parsed,
+                githubRepo: syncRepo(parsed.githubRepo),
+                githubToken: parsed.githubToken,
+                githubFilePath: parsed.githubFilePath || 'pokupochki-data.json',
+                githubBranch: parsed.githubBranch || 'main',
                 autoSync: true,
               };
               await db.saveSettings(loadedSettings);
@@ -235,21 +161,16 @@ export function usePokupochki() {
         }
       }
 
+      const destination = syncRepo(loadedSettings.githubRepo || DEFAULT_SYNC_REPO);
+      if (destination !== loadedSettings.githubRepo) {
+        loadedSettings = { ...loadedSettings, githubRepo: destination, syncStatus: 'idle', lastSyncTime: undefined };
+        await db.saveSettings(loadedSettings);
+      }
+
       // Purge any local items that are in deletedIds
       if (deletedIds && Object.keys(deletedIds).length > 0) {
         daily = daily.filter(i => !deletedIds[i.id]);
         main = main.filter(i => !deletedIds[i.id]);
-      }
-
-      // Seed initial demo data ONLY on genuine fresh first install, NEVER if user deleted items!
-      if (!hasInitialized) {
-        if (daily.length === 0 && main.length === 0) {
-          await db.setAllDailyItems(INITIAL_DAILY);
-          await db.setAllMainPurchases(INITIAL_MAIN);
-          daily = INITIAL_DAILY;
-          main = INITIAL_MAIN;
-        }
-        await db.setHasInitialized(true);
       }
 
       // Check if native Android widget bridge has items (e.g. added or deleted from home screen)
@@ -261,6 +182,7 @@ export function usePokupochki() {
             const map = new Map<string, DailyItem>();
             daily.forEach(i => map.set(i.id, i));
             widgetItems.forEach(w => {
+              if (deletedIds[w.id]) return;
               const matched = matchProduct(w.title);
               const fullItem: DailyItem = {
                 ...w,
@@ -334,9 +256,11 @@ export function usePokupochki() {
   // Save Settings
   const updateSettings = useCallback(async (newSettings: Partial<SyncSettings>) => {
     const updated: SyncSettings = { ...settings, ...newSettings };
+    settingsRef.current = updated;
     setSettings(updated);
     await db.saveSettings(updated);
-  }, [settings]);
+    if (updated.autoSync) scheduleSync();
+  }, [settings, scheduleSync]);
 
   // --- Daily Items Actions ---
   const addDailyItem = useCallback(async (title: string, price?: number) => {
@@ -416,10 +340,7 @@ export function usePokupochki() {
       syncToAndroidBridge(next);
       return next;
     });
-    await Promise.all([
-      db.deleteDailyItem(id),
-      db.recordDeletion(id),
-    ]);
+    await db.removeItems('daily_items', [id]);
     scheduleSync();
   }, [scheduleSync]);
 
@@ -428,10 +349,7 @@ export function usePokupochki() {
     const completedIds = dailyItems.filter(item => item.completed).map(i => i.id);
     setDailyItems(active);
     syncToAndroidBridge(active);
-    await Promise.all([
-      db.setAllDailyItems(active),
-      db.recordDeletions(completedIds),
-    ]);
+    await db.removeItems('daily_items', completedIds);
     scheduleSync();
   }, [dailyItems, scheduleSync]);
 
@@ -490,15 +408,12 @@ export function usePokupochki() {
 
   const deleteMainPurchase = useCallback(async (id: string) => {
     setMainPurchases(prev => prev.filter(item => item.id !== id));
-    await Promise.all([
-      db.deleteMainPurchase(id),
-      db.recordDeletion(id),
-    ]);
+    await db.removeItems('main_purchases', [id]);
     scheduleSync();
   }, [scheduleSync]);
 
   const reorderDailyItems = useCallback(async (newItems: DailyItem[]) => {
-    const ordered = newItems.map((item, idx) => ({ ...item, order: idx }));
+    const ordered = newItems.map((item, idx) => ({ ...item, order: idx, updatedAt: new Date().toISOString() }));
     setDailyItems(ordered);
     syncToAndroidBridge(ordered);
     await db.setAllDailyItems(ordered);
@@ -506,7 +421,7 @@ export function usePokupochki() {
   }, [scheduleSync]);
 
   const reorderMainPurchases = useCallback(async (newPurchases: MainPurchase[]) => {
-    const ordered = newPurchases.map((item, idx) => ({ ...item, order: idx }));
+    const ordered = newPurchases.map((item, idx) => ({ ...item, order: idx, updatedAt: new Date().toISOString() }));
     setMainPurchases(ordered);
     await db.setAllMainPurchases(ordered);
     scheduleSync();

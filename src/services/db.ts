@@ -197,20 +197,51 @@ class PokupochkiDB {
     });
   }
 
-  async recordDeletion(id: string): Promise<void> {
-    const current = await this.getDeletedIds();
-    current[id] = new Date().toISOString();
-    await this.saveDeletedIds(current);
+  async removeItems(store: 'daily_items' | 'main_purchases', ids: string[]): Promise<void> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([store, 'settings'], 'readwrite');
+      const settings = tx.objectStore('settings');
+      const request = settings.get('deleted_ids');
+      request.onsuccess = () => {
+        const value = request.result?.value || {};
+        const now = new Date().toISOString();
+        for (const id of ids) {
+          tx.objectStore(store).delete(id);
+          value[id] = now;
+        }
+        settings.put({ key: 'deleted_ids', value });
+      };
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
   }
 
-  async recordDeletions(ids: string[]): Promise<void> {
-    if (!ids || ids.length === 0) return;
-    const current = await this.getDeletedIds();
-    const now = new Date().toISOString();
-    for (const id of ids) {
-      current[id] = now;
-    }
-    await this.saveDeletedIds(current);
+  // Read, merge and persist in a single transaction so edits can't slip between read and clear.
+  async mergeForSync(merge: (local: AppData) => AppData): Promise<AppData> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(['daily_items', 'main_purchases', 'settings'], 'readwrite');
+      const daily = tx.objectStore('daily_items');
+      const main = tx.objectStore('main_purchases');
+      const settings = tx.objectStore('settings');
+      const items = daily.getAll();
+      const purchases = main.getAll();
+      const deleted = settings.get('deleted_ids');
+      let result: AppData;
+      deleted.onsuccess = () => {
+        const now = new Date().toISOString();
+        result = merge({ version: 1, exportedAt: now, lastModified: now,
+          dailyItems: items.result, mainPurchases: purchases.result, deletedIds: deleted.result?.value || {} });
+        daily.clear();
+        main.clear();
+        for (const item of result.dailyItems) daily.put(item);
+        for (const item of result.mainPurchases) main.put(item);
+        settings.put({ key: 'deleted_ids', value: result.deletedIds || {} });
+      };
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = () => reject(tx.error);
+    });
   }
 
   // --- Initialized Status ---

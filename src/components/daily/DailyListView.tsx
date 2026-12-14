@@ -34,7 +34,7 @@ export const DailyListView: React.FC<DailyListViewProps> = ({
 }) => {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [undoToast, setUndoToast] = useState<UndoToastState | null>(null);
-  const undoTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     onModalStateChange?.(isHistoryOpen);
