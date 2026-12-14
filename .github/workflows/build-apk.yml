@@ -33,6 +33,7 @@ jobs:
         run: |
           npm ci || npm install
           npm run build
+          rm -rf android/app/src/main/assets
           mkdir -p android/app/src/main/assets
           cp -r dist/* android/app/src/main/assets/
 
@@ -41,25 +42,41 @@ jobs:
         with:
           gradle-version: '8.5'
 
-      - name: Build Debug APK with Gradle
+      - name: Build release APK
+        working-directory: android
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Sign and verify APK
+        if: github.ref == 'refs/heads/main'
+        env:
+          SIGNING: ${{ secrets.POKU_SIGNING_P12 }}
         run: |
-          cd android
-          gradle assembleDebug --no-daemon --stacktrace
+          set -eu
+          umask 077
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          key="$RUNNER_TEMP/pokupochki.p12"
+          trap 'rm -f "$key"' EXIT
+          export STORE_PASS="${SIGNING%%:*}"
+          printf '%s' "${SIGNING#*:}" | base64 --decode > "$key"
+          unset SIGNING
+          "$tools" sign --ks "$key" --ks-type PKCS12 --ks-pass env:STORE_PASS --key-pass env:STORE_PASS \
+            --out Pokupochki-1.1.0.apk android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$tools" verify --verbose --print-certs Pokupochki-1.1.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pokupochki-android-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: pokupochki-android-release-apk
+          path: Pokupochki-1.1.0.apk
           retention-days: 30
 
       - name: Create or Update GitHub Release with APK
         uses: softprops/action-gh-release@v2
         if: github.ref == 'refs/heads/main'
         with:
-          tag_name: apk-latest
-          name: "Покупочки — Android APK (Актуальная версия)"
-          body: "Готовый APK-файл приложения «Покупочки» для Android. Скачайте прямо на телефон и установите."
-          files: android/app/build/outputs/apk/debug/*.apk
+          tag_name: v1.1.0
+          name: "Покупочки — Android APK (1.1.0)"
+          body: "Синхронизация через приватный репозиторий. Перед заменой старой отладочной версии сохраните резервную копию покупок. Подпись изменилась."
+          files: Pokupochki-1.1.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
