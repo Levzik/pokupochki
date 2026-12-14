@@ -19,6 +19,8 @@ android {
 
     buildTypes {
         release {
+            // Install alongside the old, differently signed debug APK.
+            applicationIdSuffix ".stable"
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }

@@ -72,14 +72,17 @@ class MainActivity : AppCompatActivity() {
                 fileUploadCallback?.onReceiveValue(null)
                 fileUploadCallback = filePathCallback
 
+                val backup = fileChooserParams?.acceptTypes?.any {
+                    it.contains("json", ignoreCase = true)
+                } == true
                 val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "image/*"
+                    type = if (backup) "*/*" else "image/*"
                 }
 
                 try {
                     startActivityForResult(
-                        Intent.createChooser(intent, "Выберите фото"),
+                        Intent.createChooser(intent, if (backup) "Выберите копию JSON" else "Выберите фото"),
                         FILE_CHOOSER_REQUEST_CODE
                     )
                 } catch (e: Exception) {
